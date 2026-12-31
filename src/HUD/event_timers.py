@@ -6,6 +6,11 @@ from buff_timers import STAMP
 DATA=json.loads(Path(__file__).with_name('eqtool_timers.json').read_text())
 AOES=[dict(r,regex=re.compile(r['pattern'],re.I)) for r in DATA['aoes']]
 SERVERS={'blue':'Blue','green':'Green','red':'Red'}
+# Live Green logs use both the legacy name-only and newer guild-qualified FTE format.
+TRAK_FTE=re.compile(r"^Trakanon engages (?P<target>[A-Za-z][A-Za-z0-9_`'-]*)(?: of <[^<>\r\n]+>)?!$",re.I)
+TRAK_KEYS=('trak:banish','trak:poison')
+TRAK_ZONE=('sebilis','oldsebilis','old sebilis')
+TRAK_SCHEDULE=(('trak:banish','Trakanon Banish (est.)',45),('trak:poison','Trakanon Poison Breath (est.)',35))
 
 def validate(data=None):
  c=dict(visible=True,collapsed=False,enabled=True,shared_enabled=True,scout=True,ring8=True,boats=False,raid=True,respawn=False,respawn_seconds=400,zone_respawn=True,warning_seconds=30,sound=True,move_mode=False,x=940,y=150,width=420,height=0,rows=5);c.update(data or {})
@@ -45,7 +50,7 @@ class Timers:
  def set_character(self,name,server):
   server=SERVERS.get(str(server).casefold(),'')
   with self.lock:
-   self.character=name;self.zone=None;self.audio.clear();self.last.clear()
+   self.character=name;self.zone=None;self.audio.clear();self.last.clear();self.clear_trak()
    if server==self.server:return
    self.server=server;self.local={};self.remote={};self.fetched=0;self.next_fetch=0;self.error='Waiting for shared estimates.'
    p=self.path()
@@ -66,16 +71,32 @@ class Timers:
   return key
  def remove(self,key):
   with self.lock:self.local.pop(str(key),None);self.save()
+ def clear_trak(self):
+  self.last.pop('trak-fte',None)
+  changed=False
+  for key in TRAK_KEYS:
+   if self.local.pop(key,None) is not None:changed=True
+  if changed:self.save()
  def consume(self,line,now,zone=None):
-  match=STAMP.match(line);text=match[2] if match else line.strip()
+  match=STAMP.match(line);text=match[2] if match else line.strip();when=now
   if match:
    try:when=dt.datetime.strptime(match[1],'%a %b %d %H:%M:%S %Y').timestamp()
    except ValueError:return
    if now-when>15 or when>now+3:return
   if len(text)>4096:return
   with self.lock:
+   if zone and str(zone).casefold() not in TRAK_ZONE:self.clear_trak()
    self.zone=zone
    if not self.config['enabled']:return
+   if re.fullmatch(r'(?:Trakanon (?:has been slain by .+?[!.]|died[!.])|You have slain Trakanon[!.])',text,re.I):
+    self.clear_trak()
+   if self.config['raid'] and (not zone or str(zone).casefold() in TRAK_ZONE):
+    fte=TRAK_FTE.fullmatch(text)
+    if fte and when-self.last.get('trak-fte',float('-inf'))>=3:
+     self.last['trak-fte']=when
+     for key,name,seconds in TRAK_SCHEDULE:
+      self.start(name,seconds,when,key,source='Observed Trakanon FTE',category='raid',detail='FTE estimate; not a confirmed cast'+(' · opening banish may be earlier' if key=='trak:banish' else ''))
+
    # Only explicit timer commands in your own chat can create a custom countdown.
    chat=re.match(r"^You (?:say|tell|shout|auction)[^']*'((?:StartTimer|PigTimer)-[^']+)'\s*$",text,re.I)
    if chat:
@@ -105,6 +126,8 @@ class Timers:
      if m:events.append(('dt:'+m[1],'Death Touch: '+m[2],45))
     if zone=='kael' and "Who dares defile my temple?! Come forth and face me!" in text:events.append(('aow','Avatar of War lockout',1200))
     for r in AOES:
+     # Trakanon timers are intentionally FTE-only, not spell landing/resist timers.
+     if str(r['zone']).casefold() in TRAK_ZONE and re.search(r'trakanon|poison|banish|shroom|blinding fear|deadly lifetap',r['name']+' '+r['pattern'],re.I):continue
      if zone==r['zone'] and r['regex'].search(text):events.append(('aoe:'+r['zone']+':'+r['name'],r['name'],r['seconds']))
     for key,name,seconds in events:
      if now-self.last.get(key,0)<3:continue
@@ -178,6 +201,6 @@ class Timers:
     r.update(remaining=max(0,left),status='Unknown / overdue' if left<=0 and category in ['scout','ring8'] else 'Due' if left<=0 else 'Running',severity='warn' if left<=self.config['warning_seconds'] else 'info')
     r['message']=r['name'];r['detail']=r['status']+' · '+r['detail'];rows.append(r)
    rows.sort(key=lambda r:(r['remaining']>0,r['remaining'],r['name']))
-   return {'alerts':rows,'class':'Timers','character':self.character,'server':self.server,'zone':self.zone,'fetched':self.fetched,'stale':now-self.fetched>180,'error':self.error,'catalog':[{'name':r['name'],'zone':r['zone'],'seconds':r['seconds']} for r in DATA['aoes']]}
+   return {'alerts':rows,'class':'Timers','character':self.character,'server':self.server,'zone':self.zone,'fetched':self.fetched,'stale':now-self.fetched>180,'error':self.error,'catalog':[{'name':r['name'],'zone':r['zone'],'seconds':r['seconds']} for r in DATA['aoes'] if not (str(r['zone']).casefold() in TRAK_ZONE and re.search(r'trakanon|poison|banish|shroom|blinding fear|deadly lifetap',r['name']+' '+r['pattern'],re.I))]+[{'name':name+' · FTE','zone':'sebilis','seconds':seconds} for key,name,seconds in TRAK_SCHEDULE]}
  def close(self):
   with self.lock:self.closed=True;self.save()
